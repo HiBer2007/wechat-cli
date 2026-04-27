@@ -21,9 +21,9 @@ from .schema_option import schema_option
 @click.option("--output", "output_path", metavar="", default=None, help="输出文件路径")
 @click.option("--from", "from_time", metavar="", default="", help="起始时间 (YYYY-MM-DD [HH:MM[:SS]])")
 @click.option("--to", "to_time", metavar="", default="", help="结束时间 (YYYY-MM-DD [HH:MM[:SS]])")
-@click.option("--limit", metavar="", default=500, help="导出数量 (默认 500)")
+@click.option("--limit", metavar="", default=500, help="导出数量 (默认 500)")`n@click.option("--media", is_flag=True, help="解析媒体文件路径")
 @click.pass_context
-def export(ctx, chat_name, fmt, output_path, from_time, to_time, limit):
+def export(ctx, chat_name, fmt, output_path, from_time, to_time, limit, media):
     """导出聊天记录为 markdown、纯文本或机器可读格式
 
     \b
@@ -31,7 +31,7 @@ def export(ctx, chat_name, fmt, output_path, from_time, to_time, limit):
       wechat-cli export "张三" --format markdown
       wechat-cli export "AI交流群" --format txt --output chat.txt
       wechat-cli export "张三" --format ndjson --output chat.ndjson
-      wechat-cli export "张三" --from "2026-04-01" --limit 1000
+      wechat-cli export "张三" --from "2026-04-01" --limit 1000 --media
     """
     app = ctx.obj
 
@@ -126,3 +126,4 @@ def _format_txt(display_name, chat_type, time_range, export_time, lines):
     )
     body = "\n".join(lines)
     return header + "\n" + body
+
