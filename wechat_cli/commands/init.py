@@ -1,112 +1,100 @@
-"""init 命令 — 交互式初始化，提取密钥并生成配置"""
+"""init 命令 — 显式授权后扫描并以 generation 原子初始化。"""
 
-import json
 import os
-import sys
-from contextlib import redirect_stdout
 
 import click
 
-from ..core.config import STATE_DIR, CONFIG_FILE, KEYS_FILE, auto_detect_db_dir
-from ..output.formatter import INIT_FORMATS, output_json
-from .schema_option import schema_option
+from ..core.config import CONFIG_FILE, KEYS_FILE, STATE_DIR, auto_detect_db_dir
+from ..core.secure_files import ensure_private_directory, redact_sensitive_text
+from ..core.state import commit_generation, resolve_active_generation, state_lock
+from ..keys.capabilities import evaluate_scan_capability
 
 
-@click.command()
-@schema_option("init")
-@click.option("--db-dir", metavar="", default=None, help="微信数据目录路径 (默认自动检测)")
-@click.option("--force", is_flag=True, help="强制重新提取密钥")
-@click.option("--format", "fmt", default="text", type=click.Choice(INIT_FORMATS), metavar="", help="输出格式: text, json (默认 text)")
-def init(db_dir, force, fmt):
-    """初始化 wechat-cli：提取密钥并生成配置"""
-    json_mode = fmt == "json"
-    _echo("WeChat CLI 初始化", json_mode)
-    _echo("=" * 40, json_mode)
-
-    # 1. 检查是否已初始化
-    if os.path.exists(CONFIG_FILE) and os.path.exists(KEYS_FILE) and not force:
-        if json_mode:
-            output_json({
-                "status": "already_initialized",
-                "config": CONFIG_FILE,
-                "keys": KEYS_FILE,
-            })
-            return
-        click.echo(f"已初始化（配置: {CONFIG_FILE}）")
-        click.echo("使用 --force 重新提取密钥")
-        return
-
-    # 2. 创建状态目录
-    os.makedirs(STATE_DIR, exist_ok=True)
-
-    # 3. 确定 db_dir
+def _resolve_db_dir(db_dir):
     if db_dir is None:
         db_dir = auto_detect_db_dir()
         if db_dir is None:
-            _exit_error(json_mode, "未能自动检测到微信数据目录", hint="wechat-cli init --db-dir ~/path/to/db_storage")
-            sys.exit(1)
-        _echo(f"[+] 检测到微信数据目录: {db_dir}", json_mode)
-    else:
-        db_dir = os.path.abspath(db_dir)
-        if not os.path.isdir(db_dir):
-            _exit_error(json_mode, f"目录不存在: {db_dir}")
-            sys.exit(1)
-        _echo(f"[+] 使用指定数据目录: {db_dir}", json_mode)
+            raise click.ClickException(
+                "[WXCLI_DB_NOT_FOUND] 未能自动检测微信数据目录，请使用 --db-dir 指定"
+            )
+    db_dir = os.path.abspath(db_dir)
+    if not os.path.isdir(db_dir):
+        raise click.ClickException(f"[WXCLI_DB_NOT_FOUND] 目录不存在: {db_dir}")
+    return db_dir
 
-    # 4. 提取密钥
-    _echo("\n开始提取密钥...", json_mode)
-    try:
-        from ..keys import extract_keys
-        if json_mode:
-            with redirect_stdout(sys.stderr):
-                key_map = extract_keys(db_dir, KEYS_FILE)
-        else:
-            key_map = extract_keys(db_dir, KEYS_FILE)
-    except RuntimeError as e:
-        hint = None if "sudo" in str(e).lower() else "macOS/Linux 可能需要 sudo 权限"
-        _exit_error(json_mode, f"密钥提取失败: {e}", hint=hint)
-        sys.exit(1)
-    except Exception as e:
-        _exit_error(json_mode, f"密钥提取出错: {e}")
-        sys.exit(1)
 
-    # 5. 写入配置
-    cfg = {
-        "db_dir": db_dir,
-    }
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+def _render_scan_plan(db_dir, capability):
+    identity = capability["identity"]
+    click.echo("初始化计划（只读，尚未读取微信进程内存）")
+    click.echo(f"  数据目录: {db_dir}")
+    click.echo(f"  客户端: {identity['executable']} {identity['client_version']}")
+    click.echo(f"  发布者: {identity['publisher']}")
+    click.echo(f"  扫描能力: {'已验收' if capability['supported'] else '未验收'}")
+    click.echo(f"  结果代码: {capability['reason_code']}")
 
-    if json_mode:
-        output_json({
-            "status": "initialized",
-            "config": CONFIG_FILE,
-            "keys": KEYS_FILE,
-            "db_dir": db_dir,
-            "key_count": len(key_map),
-        })
+
+@click.command()
+@click.option("--db-dir", default=None, help="微信数据目录路径（默认自动检测）")
+@click.option("--force", is_flag=True, help="替换已有初始化状态")
+@click.option("--dry-run", is_flag=True, help="只显示计划，不读进程内存且不写状态")
+@click.option("--scan-memory", is_flag=True, help="明确请求读取微信进程内存")
+@click.option(
+    "--confirm-memory-scan",
+    is_flag=True,
+    help="确认已知晓进程内存扫描可能触发客户端安全告警",
+)
+def init(db_dir, force, dry_run, scan_memory, confirm_memory_scan):
+    """初始化 wechat-cli；默认只做安全预检，不会扫描进程内存。"""
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+        raise click.ClickException(
+            "[WXCLI_ROOT_SESSION_DENIED] 请以普通用户运行；仅扫描 helper 可请求 sudo"
+        )
+
+    db_dir = _resolve_db_dir(db_dir)
+    capability = evaluate_scan_capability()
+    _render_scan_plan(db_dir, capability)
+
+    if dry_run:
         return
+    if not scan_memory:
+        click.echo(
+            "\n未执行扫描。推荐将受信 helper 的 JSON 输出通过 "
+            "wechat-cli keys import --stdin 导入。"
+        )
+        click.echo("如确需内存扫描，必须同时使用 --scan-memory --confirm-memory-scan。")
+        click.get_current_context().exit(2)
+    if not confirm_memory_scan:
+        raise click.ClickException(
+            "[WXCLI_SCAN_CONFIRMATION_REQUIRED] 缺少 --confirm-memory-scan"
+        )
+    if not capability["supported"]:
+        raise click.ClickException(
+            "[WXCLI_SCAN_UNSUPPORTED_CLIENT] 当前客户端版本/发布者没有通过真实环境验收；"
+            "已在申请进程内存读取权限前停止"
+        )
 
-    click.echo(f"\n[+] 初始化完成!")
-    click.echo(f"    配置: {CONFIG_FILE}")
-    click.echo(f"    密钥: {KEYS_FILE}")
-    click.echo(f"    提取到 {len(key_map)} 个数据库密钥")
-    click.echo("\n现在可以使用:")
-    click.echo("  wechat-cli sessions")
-    click.echo("  wechat-cli history \"联系人\"")
+    ensure_private_directory(STATE_DIR, tighten_existing=True)
+    with state_lock(STATE_DIR):
+        active = resolve_active_generation(STATE_DIR)
+        legacy_ready = os.path.exists(CONFIG_FILE) and os.path.exists(KEYS_FILE)
+        if active and not force:
+            click.echo(f"已初始化（配置: {active}）")
+            click.echo("使用 --force 替换已有状态")
+            return
+        if legacy_ready and not force:
+            raise click.ClickException(
+                "[WXCLI_LEGACY_KEYS_PRESENT] 检测到旧版明文密钥状态；使用 --force 迁移"
+            )
 
+        click.echo("\n开始已授权的内存扫描...")
+        try:
+            from ..keys import extract_keys_for_init
 
-def _echo(message, json_mode):
-    click.echo(message, err=json_mode)
+            key_document = extract_keys_for_init(db_dir)
+            generation = commit_generation(STATE_DIR, {"db_dir": db_dir}, key_document)
+        except Exception as error:
+            raise click.ClickException(redact_sensitive_text(str(error))) from None
 
-
-def _exit_error(json_mode, message, hint=None):
-    if json_mode:
-        data = {"status": "error", "error": message}
-        if hint:
-            data["hint"] = hint
-        output_json(data)
-        return
-    click.echo(f"[!] {message}", err=True)
-    if hint:
-        click.echo(f"提示: {hint}", err=True)
+    click.echo("\n[+] 初始化完成")
+    click.echo(f"    配置: {os.path.join(generation, 'config.json')}")
+    click.echo(f"    提取到 {len(key_document)} 个数据库密钥")

@@ -5,6 +5,7 @@ import sys
 import click
 
 from .core.context import AppContext
+from .core.secure_files import redact_sensitive_text
 
 _VERSION = "0.2.4"
 
@@ -30,17 +31,17 @@ def cli(ctx, config_path):
       wechat-cli contacts --query "李"              # 搜索联系人
       wechat-cli new-messages                       # 获取增量新消息
     """
-    # init/version/login-status 命令不需要 AppContext
-    if ctx.invoked_subcommand in ("init", "version", "login-status"):
+    # 初始化、预检和密钥管理命令不需要 AppContext。
+    if ctx.invoked_subcommand in ("init", "doctor", "keys", "login-status", "records", "version", "_elevated-scan-helper"):
         return
 
     try:
         ctx.obj = AppContext(config_path)
     except FileNotFoundError as e:
-        click.echo(str(e), err=True)
+        click.echo(redact_sensitive_text(str(e)), err=True)
         sys.exit(1)
     except Exception as e:
-        click.echo(f"初始化失败: {e}", err=True)
+        click.echo(f"初始化失败: {redact_sensitive_text(str(e))}", err=True)
         sys.exit(1)
 
 
@@ -58,6 +59,9 @@ from .commands.unread import unread
 from .commands.favorites import favorites
 from .commands.login_status import login_status
 from .commands.records import records
+from .commands.doctor import doctor
+from .commands.keys import keys
+from .keys.elevated_helper import elevated_scan_helper
 
 cli.add_command(init)
 cli.add_command(sessions)
@@ -72,6 +76,9 @@ cli.add_command(unread)
 cli.add_command(favorites)
 cli.add_command(login_status)
 cli.add_command(records)
+cli.add_command(doctor)
+cli.add_command(keys)
+cli.add_command(elevated_scan_helper)
 
 
 if __name__ == "__main__":
