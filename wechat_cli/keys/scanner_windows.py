@@ -1,12 +1,4 @@
-"""Windows 密钥提取 — 扫描 Weixin.exe 进程内存。
-
-支持两条路径：
-
-1. 明文扫描（WeChat <= 4.1.8）：内存里直接有 `x'<key><salt>'` 的 ASCII 字面量。
-2. 掩码扫描（WeChat 4.1+）：字面量还在，但整段被一个固定 32 字节掩码异或过，
-   ASCII 的 `x'` 锚点因此消失，明文扫描命中数为 0。这里把锚点也按同样的掩码
-   异或一遍再搜，解出来仍是同一个 `x'<key><salt>'` 格式。
-"""
+"""Windows 密钥提取 — 扫描 Weixin.exe 进程内存"""
 
 import ctypes
 import ctypes.wintypes as wt
@@ -16,10 +8,7 @@ import re
 import subprocess
 import time
 
-from .common import (
-    collect_db_files, scan_memory_for_keys, cross_verify_keys, save_results,
-    verify_enc_key,
-)
+from .common import collect_db_files, scan_memory_for_keys, cross_verify_keys, save_results, KEY_SZ, verify_enc_key
 
 print = functools.partial(print, flush=True)
 
@@ -27,16 +16,15 @@ kernel32 = ctypes.windll.kernel32
 MEM_COMMIT = 0x1000
 READABLE = {0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80}
 
-# --- WeChat 4.1+ 的 Config.Cipher 混淆掩码 ---
-# 4.1+ 用这 32 个字节把 `x'<64 hex key><32 hex salt>'` 整段异或后再放进内存。
-# 异或是可逆的，所以这不是加密，只是让按 "x'" 做字符串扫描的工具全部失效。
-CIPHER_MASK = bytes.fromhex(
+# Windows 4.1+ Config.Cipher 扫描常量
+WINDOWS_CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
+WINDOWS_CONFIG_XOR_MASK = bytes.fromhex(
     "d2c7442458020000004889442450488b"
     "450048844c2448488944254048584c24"
 )
-# 一个完整的 96 字符字面量 + 引号约 100 字节，留足余量按同一相位往后解。
-LITERAL_WINDOW = 220
-LITERAL_RE = re.compile(rb"^[xX]'([0-9a-fA-F]{64,192})'")
+WINDOWS_MAX_USER_ADDRESS = 0x0000_8000_0000_0000
+WINDOWS_CONFIG_BLOB_MAX = 1024
+WINDOWS_CONFIG_LITERAL_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
 
 
 class MBI(ctypes.Structure):
@@ -93,71 +81,216 @@ def _enum_regions(h):
     return regs
 
 
-def _masked_anchors():
-    """32 个相位下，`x'` 两字节被掩码异或后的样子。"""
-    n = len(CIPHER_MASK)
-    return [
-        (k, bytes([ord("x") ^ CIPHER_MASK[k], ord("'") ^ CIPHER_MASK[(k + 1) % n]]))
-        for k in range(n)
-    ]
+def _xor_repeat(data, mask):
+    """XOR 解码：用 mask 循环异或 data"""
+    return bytes(value ^ mask[index % len(mask)] for index, value in enumerate(data))
 
 
-def _decode_at(data, start, phase):
-    n = len(CIPHER_MASK)
-    window = data[start:start + LITERAL_WINDOW]
-    return bytes(b ^ CIPHER_MASK[(phase + i) % n] for i, b in enumerate(window))
+def _u64_from(data, offset):
+    """从 data 的 offset 位置读取小端 uint64"""
+    if offset < 0 or offset + 8 > len(data):
+        return 0
+    return struct.unpack_from("<Q", data, offset)[0]
 
 
-def _record_literal(run, addr, db_files, salt_to_dbs, key_map, remaining_salts, pid, print_fn):
-    """把解出的 hex 串按 `key + salt` 拆开；HMAC 校验通过才记账。"""
-    if len(run) < 96:
-        return
-    enc_key_hex = run[:64]
-    salt_candidates = [run[64:96]]
-    if len(run) > 96:
-        salt_candidates.append(run[-32:])
-
-    salt_hex = next((s for s in salt_candidates if s in remaining_salts), None)
-    if salt_hex is None:
-        return
-
-    enc_key = bytes.fromhex(enc_key_hex)
-    for rel, path, sz, s, page1 in db_files:
-        if s != salt_hex:
-            continue
-        if verify_enc_key(enc_key, page1):
-            key_map[salt_hex] = enc_key_hex
-            remaining_salts.discard(salt_hex)
-            print_fn(f"\n  [FOUND:masked] salt={salt_hex}")
-            print_fn(f"    enc_key={enc_key_hex}")
-            print_fn(f"    PID={pid} 地址: 0x{addr:016X}")
-            print_fn(f"    数据库: {', '.join(salt_to_dbs[salt_hex])}")
-        return
+def _probable_32_byte_key(data):
+    """判断是否可能是 32 字节密钥"""
+    return len(data) == KEY_SZ and len(set(data)) >= 15 and data not in {b"\x00" * KEY_SZ, b"\xff" * KEY_SZ}
 
 
-def scan_memory_for_masked_literals(data, base_addr, db_files, salt_to_dbs, key_map,
-                                    remaining_salts, pid, print_fn):
-    """扫描 WeChat 4.1+ 的掩码字面量，返回解出的字面量个数。
+def _find_bytes_in_regions(regions, read_fn, needle):
+    """在内存区域中查找字节串，返回所有匹配地址"""
+    addresses = set()
+    overlap = max(0, len(needle) - 1)
+    for base, size in regions:
+        offset = 0
+        tail = b""
+        tail_base = base
+        chunk_size = 2 * 1024 * 1024
 
-    只在两字节锚点命中处解码 + HMAC 校验，不逐字节枚举，所以额外开销很小
-    （命中候选通常只有几十个）。
-    """
+        while offset < size:
+            current_size = min(chunk_size, size - offset)
+            chunk = read_fn(base + offset, current_size) or b""
+            data_base = tail_base if tail else base + offset
+            data = tail + chunk
+
+            if data:
+                pos = data.find(needle)
+                while pos >= 0:
+                    addresses.add(data_base + pos)
+                    pos = data.find(needle, pos + 1)
+
+                if overlap:
+                    tail = data[-overlap:]
+                    tail_base = data_base + max(0, len(data) - len(tail))
+                else:
+                    tail = b""
+                    tail_base = base + offset + current_size
+            else:
+                tail = b""
+                tail_base = base + offset + current_size
+            offset += current_size
+
+    return addresses
+
+
+def _windows_v411_config_key_candidates(blob):
+    """从 Config.Cipher blob 中提取密钥候选"""
+    if not blob or len(blob) > WINDOWS_CONFIG_BLOB_MAX:
+        return []
+    decoded = _xor_repeat(blob, WINDOWS_CONFIG_XOR_MASK)
+    out = []
+    seen = set()
+
+    for match in WINDOWS_CONFIG_LITERAL_RE.finditer(decoded):
+        run = match.group(1).decode("ascii").lower()
+        starts = [0]
+        if len(run) > 96:
+            starts.extend(range(0, len(run) - 63, 32))
+            starts.append(len(run) - 64)
+
+        for start in dict.fromkeys(starts):
+            if start < 0 or start + 64 > len(run):
+                continue
+            enc_key_hex = run[start:start + 64]
+            try:
+                enc_key = bytes.fromhex(enc_key_hex)
+            except ValueError:
+                continue
+            if not _probable_32_byte_key(enc_key):
+                continue
+
+            embedded_salt = None
+            if start + 96 <= len(run):
+                embedded_salt = run[start + 64:start + 96]
+
+            item = (enc_key_hex, embedded_salt)
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+
+    return out
+
+
+def _verify_direct_key_candidate(enc_key_hex, embedded_salt, db_files, salt_to_dbs, key_map, remaining_salts):
+    """验证单个密钥候选"""
     if not remaining_salts:
         return 0
-    decoded_count = 0
-    visited = set()
-    for phase, anchor in _masked_anchors():
-        pos = data.find(anchor)
-        while pos >= 0:
-            if pos not in visited:
-                visited.add(pos)
-                m = LITERAL_RE.match(_decode_at(data, pos, phase))
-                if m:
-                    decoded_count += 1
-                    _record_literal(m.group(1).decode(), base_addr + pos, db_files,
-                                    salt_to_dbs, key_map, remaining_salts, pid, print_fn)
-            pos = data.find(anchor, pos + 1)
-    return decoded_count
+    try:
+        enc_key = bytes.fromhex(enc_key_hex)
+    except ValueError:
+        return 0
+    if not _probable_32_byte_key(enc_key):
+        return 0
+
+    matched = 0
+    target_salts = [embedded_salt] if embedded_salt in remaining_salts else list(remaining_salts)
+
+    for salt_hex in target_salts:
+        if salt_hex not in remaining_salts:
+            continue
+        for _rel, _path, _sz, s, page1 in db_files:
+            if s == salt_hex and verify_enc_key(enc_key, page1):
+                key_map[salt_hex] = enc_key_hex
+                remaining_salts.discard(salt_hex)
+                matched += 1
+                break
+
+    return matched
+
+
+def _scan_config_cipher(pid, h, regions, db_files, salt_to_dbs, key_map, remaining_salts):
+    """Windows 4.1+ Config.Cipher 扫描"""
+    if not remaining_salts:
+        return 0
+
+    # 查找 Config.Cipher 名称字符串
+    needle_addresses = _find_bytes_in_regions(regions, lambda addr, sz: _read_mem(h, addr, sz), WINDOWS_CONFIG_CIPHER_NAME)
+    if not needle_addresses:
+        return 0
+
+    print(f"[*] Config.Cipher 扫描: 找到 {len(needle_addresses)} 个名称匹配")
+
+    # 构建地址+长度对的字节模式
+    pair_patterns = [
+        struct.pack("<Q", addr) + struct.pack("<Q", len(WINDOWS_CONFIG_CIPHER_NAME))
+        for addr in needle_addresses
+    ]
+
+    seen_config_ptrs = set()
+    seen_candidates = set()
+    matched_count = 0
+    candidate_count = 0
+
+    # 扫描内存区域查找指向 Config.Cipher 的引用
+    for base, size in regions:
+        if not remaining_salts:
+            break
+
+        data = _read_mem(h, base, size)
+        if not data:
+            continue
+
+        for pattern in pair_patterns:
+            pos = data.find(pattern)
+            while pos >= 0:
+                qaddr = base + pos
+                node_base = qaddr - 0x10
+                node = _read_mem(h, node_base, 0x50)
+                if not node or len(node) < 0x40:
+                    pos = data.find(pattern, pos + 1)
+                    continue
+
+                if _u64_from(node, 0x10) not in needle_addresses or _u64_from(node, 0x18) != len(WINDOWS_CONFIG_CIPHER_NAME):
+                    pos = data.find(pattern, pos + 1)
+                    continue
+
+                config_ptr = _u64_from(node, 0x28)
+                if not (0x10000 <= config_ptr < WINDOWS_MAX_USER_ADDRESS):
+                    pos = data.find(pattern, pos + 1)
+                    continue
+
+                seen_config_ptrs.add(config_ptr)
+
+                # 读取 Config 对象
+                obj = _read_mem(h, config_ptr + 0x88, 0x28)
+                if not obj or len(obj) < 0x18:
+                    pos = data.find(pattern, pos + 1)
+                    continue
+
+                data_ptr = _u64_from(obj, 0x8)
+                data_len = _u64_from(obj, 0x10)
+                if not (0 < data_len <= WINDOWS_CONFIG_BLOB_MAX and 0x10000 <= data_ptr < WINDOWS_MAX_USER_ADDRESS):
+                    pos = data.find(pattern, pos + 1)
+                    continue
+
+                blob = _read_mem(h, data_ptr, int(data_len))
+                if not blob or len(blob) != data_len:
+                    pos = data.find(pattern, pos + 1)
+                    continue
+
+                # 提取并验证密钥候选
+                for enc_key_hex, embedded_salt in _windows_v411_config_key_candidates(blob):
+                    candidate = (enc_key_hex, embedded_salt)
+                    if candidate in seen_candidates:
+                        continue
+                    seen_candidates.add(candidate)
+                    candidate_count += 1
+
+                    matched = _verify_direct_key_candidate(
+                        enc_key_hex, embedded_salt, db_files, salt_to_dbs,
+                        key_map, remaining_salts
+                    )
+                    if matched:
+                        matched_count += matched
+
+                pos = data.find(pattern, pos + 1)
+
+    if matched_count:
+        print(f"[+] Config.Cipher 扫描匹配 {matched_count}/{len(salt_to_dbs)} salts (候选={candidate_count})")
+
+    return matched_count
+
 
 
 def extract_keys(db_dir, output_path, pid=None):
@@ -187,10 +320,13 @@ def extract_keys(db_dir, output_path, pid=None):
     key_map = {}
     remaining_salts = set(salt_to_dbs.keys())
     all_hex_matches = 0
-    masked_literals = 0
     t0 = time.time()
 
+    # 优先尝试 Config.Cipher 扫描（Windows 4.1+）
     for pid_val, mem_kb in pids:
+        if not remaining_salts:
+            break
+
         h = kernel32.OpenProcess(0x0010 | 0x0400, False, pid_val)
         if not h:
             print(f"[WARN] 无法打开进程 PID={pid_val}，跳过")
@@ -200,33 +336,37 @@ def extract_keys(db_dir, output_path, pid=None):
             regions = _enum_regions(h)
             total_bytes = sum(s for _, s in regions)
             total_mb = total_bytes / 1024 / 1024
-            print(f"\n[*] 扫描 PID={pid_val} ({total_mb:.0f}MB, {len(regions)} 区域)")
+            print(f"\n[*] PID={pid_val} ({total_mb:.0f}MB, {len(regions)} 区域)")
 
-            scanned_bytes = 0
-            for reg_idx, (base, size) in enumerate(regions):
-                data = _read_mem(h, base, size)
-                scanned_bytes += size
-                if not data:
-                    continue
+            # 先尝试 Config.Cipher 扫描
+            matched = _scan_config_cipher(pid_val, h, regions, db_files, salt_to_dbs, key_map, remaining_salts)
+            if matched and not remaining_salts:
+                print(f"[+] Config.Cipher 扫描已覆盖所有数据库")
+                kernel32.CloseHandle(h)
+                break
 
-                all_hex_matches += scan_memory_for_keys(
-                    data, hex_re, db_files, salt_to_dbs,
-                    key_map, remaining_salts, base, pid_val, print,
-                )
+            # 如果还有剩余，回退到传统扫描
+            if remaining_salts:
+                print(f"[*] 传统内存扫描 (剩余 {len(remaining_salts)} salts)")
+                scanned_bytes = 0
+                for reg_idx, (base, size) in enumerate(regions):
+                    data = _read_mem(h, base, size)
+                    scanned_bytes += size
+                    if not data:
+                        continue
 
-                # 4.1+ 的字面量被异或过，明文扫描必然 0 命中，这里补第二遍。
-                masked_literals += scan_memory_for_masked_literals(
-                    data, base, db_files, salt_to_dbs,
-                    key_map, remaining_salts, pid_val, print,
-                )
-
-                if (reg_idx + 1) % 200 == 0:
-                    elapsed = time.time() - t0
-                    progress = scanned_bytes / total_bytes * 100 if total_bytes else 100
-                    print(
-                        f"  [{progress:.1f}%] {len(key_map)}/{len(salt_to_dbs)} salts matched, "
-                        f"{all_hex_matches} hex patterns, {elapsed:.1f}s"
+                    all_hex_matches += scan_memory_for_keys(
+                        data, hex_re, db_files, salt_to_dbs,
+                        key_map, remaining_salts, base, pid_val, print,
                     )
+
+                    if (reg_idx + 1) % 200 == 0:
+                        elapsed = time.time() - t0
+                        progress = scanned_bytes / total_bytes * 100 if total_bytes else 100
+                        print(
+                            f"  [{progress:.1f}%] {len(key_map)}/{len(salt_to_dbs)} salts matched, "
+                            f"{all_hex_matches} hex patterns, {elapsed:.1f}s"
+                        )
         finally:
             kernel32.CloseHandle(h)
 
@@ -235,8 +375,7 @@ def extract_keys(db_dir, output_path, pid=None):
             break
 
     elapsed = time.time() - t0
-    print(f"\n扫描完成: {elapsed:.1f}s, {len(pids)} 个进程, "
-          f"{all_hex_matches} 明文命中, {masked_literals} 掩码字面量")
+    print(f"\n扫描完成: {elapsed:.1f}s, {len(pids)} 个进程, {all_hex_matches} hex模式")
 
     cross_verify_keys(db_files, salt_to_dbs, key_map, print)
     return save_results(db_files, salt_to_dbs, key_map, output_path, print)
