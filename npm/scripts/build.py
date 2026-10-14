@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Build wechat-cli standalone binaries with PyInstaller."""
+"""使用 PyInstaller 构建当前主机的独立可执行文件。"""
 
+import importlib.util
 import os
+import platform as host_platform
 import subprocess
 import sys
 from pathlib import Path
@@ -11,87 +13,41 @@ NPM_DIR = ROOT / "npm"
 PLATFORMS_DIR = NPM_DIR / "platforms"
 
 PLATFORM_MAP = {
-    "darwin-arm64":  {"target": "macos"},
-    "darwin-x64":    {"target": "macos"},
-    "linux-x64":     {"target": "linux"},
-    "linux-arm64":   {"target": "linux"},
-    "win32-x64":     {"target": "win"},
+    "darwin-arm64": {"target": "macos"},
+    "darwin-x64": {"target": "macos"},
+    "linux-x64": {"target": "linux"},
+    "linux-arm64": {"target": "linux"},
+    "win32-x64": {"target": "win"},
 }
 
 
 def current_platform():
-    import platform as host
-
-    system = host.system().lower()
-    machine = host.machine().lower()
-    if system == "darwin":
-        return "darwin-arm64" if machine == "arm64" else "darwin-x64"
-    if system == "windows" and machine in {"amd64", "x86_64"}:
-        return "win32-x64"
-    if system == "linux":
-        return "linux-arm64" if machine in {"arm64", "aarch64"} else "linux-x64"
-    raise RuntimeError(f"Unsupported build host: {system}-{machine}")
-
-
-def build_macos_scanner(platform):
-    source = ROOT / "wechat_cli" / "bin" / "find_all_keys_macos.c"
-    arch = "arm64" if platform == "darwin-arm64" else "x86_64"
-    output_dir = ROOT / "build" / "native" / platform
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output = output_dir / f"find_all_keys_macos.{arch}"
-    subprocess.check_call([
-        "/usr/bin/clang", "-O2", "-arch", arch, str(source),
-        "-framework", "Foundation", "-o", str(output),
-    ])
-    payload = output.read_bytes()
-    if b"[REDACTED]" not in payload or b"%-25s %-66s %s" in payload:
-        output.unlink(missing_ok=True)
-        raise RuntimeError("macOS scanner failed the redaction artifact gate")
-    return output
+    system = {"Darwin": "darwin", "Linux": "linux", "Windows": "win32"}.get(
+        host_platform.system(), host_platform.system().lower()
+    )
+    machine = host_platform.machine().lower()
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    return f"{system}-{arch}"
 
 
 def ensure_pyinstaller():
-    try:
-        import PyInstaller  # noqa: F401
-        return
-    except ImportError:
-        pass
-    print("[+] Installing PyInstaller...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
-
-
-def clear_macos_xattrs(path: Path):
-    if sys.platform != "darwin":
-        return
-    subprocess.run(
-        ["xattr", "-cr", str(path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    if importlib.util.find_spec("PyInstaller") is None:
+        raise RuntimeError("缺少 PyInstaller，请先在构建环境安装 wechat-cli[build]；不会自动安装依赖")
 
 
 def build_platform(platform: str):
-    host_platform = current_platform()
-    if platform != host_platform:
-        print(f"[-] Refusing cross-labelled build: host={host_platform}, target={platform}")
+    if platform not in PLATFORM_MAP or platform != current_platform():
+        print(f"[-] 仅能构建当前主机 {current_platform()}，不能构建 {platform}")
         return False
-    os_name, arch = platform.split("-")
-    ext = ".exe" if os_name == "win32" else ""
+    ensure_pyinstaller()
+    ext = ".exe" if platform.startswith("win32-") else ""
     binary_name = f"wechat-cli{ext}"
-
     output_dir = PLATFORMS_DIR / platform / "bin"
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"\n{'='*60}")
-    print(f"Building for {platform}...")
-    print(f"{'='*60}")
-
+    print(f"[+] 正在构建 {platform}...")
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--onedir",
+        "--onefile",
         "--name", "wechat-cli",
         "--distpath", str(output_dir),
         "--workpath", str(ROOT / "build" / f"wechat-cli_{platform}"),
@@ -100,93 +56,51 @@ def build_platform(platform: str):
         "--clean",
     ]
 
-    # macOS scanner must be rebuilt from the current source on the matching host.
-    if os_name == "darwin":
-        try:
-            scanner = build_macos_scanner(platform)
-        except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
-            print(f"[-] macOS scanner build/gate failed: {error}")
-            return False
-        cmd.extend(["--add-binary", f"{scanner}:wechat_cli/bin"])
+    # 只捆绑源码和配置，不复用旧预编译 arm64 helper；新版编译及签名由探针负责。
+    for directory, patterns in (
+        ("bin", ("*.c", "*.plist")),
+        ("keys", ("*.js", "*.plist")),
+    ):
+        resource_dir = ROOT / "wechat_cli" / directory
+        for pattern in patterns:
+            for resource in sorted(resource_dir.glob(pattern)):
+                cmd.extend(["--add-data", f"{resource}{os.pathsep}wechat_cli/{directory}"])
 
-    # Hidden imports
-    hidden = ["pysqlcipher3", "sqlcipher3", "Cryptodome", "zstandard"]
-    for h in hidden:
-        cmd.extend(["--hidden-import", h])
-
+    for module in ("Crypto", "zstandard"):
+        cmd.extend(["--hidden-import", module])
+    # 可选 Frida 包含原生扩展和运行资源；查询构建无需安装它。
+    if importlib.util.find_spec("frida") is not None:
+        cmd.extend(["--collect-all", "frida"])
     cmd.append(str(ROOT / "entry.py"))
-
-    print(f"[+] Running: {' '.join(cmd)}")
-
+    print(f"[+] 执行: {' '.join(cmd)}")
     try:
         subprocess.check_call(cmd, cwd=str(ROOT))
     except subprocess.CalledProcessError as e:
-        print(f"[-] Build failed for {platform}: {e}")
+        print(f"[-] {platform} 构建失败: {e}")
         return False
-
-    bundle_dir = output_dir / "wechat-cli"
-    binary_path = bundle_dir / binary_name
-    if not binary_path.exists():
-        print(f"[-] Binary not found: {binary_path}")
-        return False
-
-    # Keep the npm package contract stable: platform packages expose
-    # bin/wechat-cli, with PyInstaller's support files next to it.
-    flattened_bundle_dir = output_dir / "_pyinstaller_bundle"
-    if flattened_bundle_dir.exists():
-        shutil.rmtree(flattened_bundle_dir)
-    bundle_dir.rename(flattened_bundle_dir)
-    for item in flattened_bundle_dir.iterdir():
-        shutil.move(str(item), str(output_dir / item.name))
-    flattened_bundle_dir.rmdir()
     binary_path = output_dir / binary_name
-    clear_macos_xattrs(output_dir)
-
-    print(f"[+] Built: {binary_path}")
-    bundle_size = sum(p.stat().st_size for p in output_dir.rglob("*") if p.is_file())
-    print(f"    Bundle size: {bundle_size / 1024 / 1024:.1f} MB")
+    if not binary_path.exists():
+        print(f"[-] 未找到可执行文件: {binary_path}")
+        return False
+    print(f"[+] 已构建: {binary_path}")
+    print(f"    大小: {binary_path.stat().st_size / 1024 / 1024:.1f} MB")
     return True
 
 
 def main():
-    if len(sys.argv) > 1:
-        platforms = sys.argv[1:]
-    else:
-        # Default: build for current platform only
-        try:
-            platforms = [current_platform()]
-        except RuntimeError as error:
-            print(error)
-            print(f"Usage: {sys.argv[0]} [platform...]")
-            print(f"  Platforms: {', '.join(PLATFORM_MAP.keys())}")
-            sys.exit(1)
-
-    print(f"[+] Building for: {', '.join(platforms)}")
-    unknown = [name for name in platforms if name not in PLATFORM_MAP]
-    if unknown:
-        print(f"[-] Unknown platform(s): {', '.join(unknown)}")
+    platforms = sys.argv[1:] or [current_platform()]
+    if any(p not in PLATFORM_MAP or p != current_platform() for p in platforms):
+        print(f"[-] PyInstaller 只能构建当前主机: {current_platform()}")
         sys.exit(1)
-    host_platform = current_platform()
-    if any(name != host_platform for name in platforms):
-        print(f"[-] Refusing cross-labelled build: host={host_platform}, targets={platforms}")
+    try:
+        ensure_pyinstaller()
+    except RuntimeError as e:
+        print(f"[-] {e}")
         sys.exit(1)
-    ensure_pyinstaller()
-
-    results = {}
-    for p in platforms:
-        if p not in PLATFORM_MAP:
-            print(f"[-] Unknown platform: {p}")
-            results[p] = False
-            continue
-        results[p] = build_platform(p)
-
-    print(f"\n{'='*60}")
-    print("Build Summary:")
+    results = {p: build_platform(p) for p in platforms}
+    print("\n构建汇总:")
     for p, ok in results.items():
-        status = "OK" if ok else "FAILED"
-        print(f"  {p}: {status}")
-    print(f"{'='*60}")
-
+        print(f"  {p}: {'成功' if ok else '失败'}")
     if not all(results.values()):
         sys.exit(1)
 

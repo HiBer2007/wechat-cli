@@ -4,13 +4,13 @@
 
 **命令行查询本地微信数据，专为 AI 集成设计。**
 
-[![npm version](https://img.shields.io/npm/v/@canghe_ai/wechat-cli.svg)](https://www.npmjs.com/package/@canghe_ai/wechat-cli)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/freestylefly/wechat-cli)
+[![npm 版本](https://img.shields.io/npm/v/@canghe_ai/wechat-cli.svg)](https://www.npmjs.com/package/@canghe_ai/wechat-cli)
+[![开源协议：Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![平台](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/freestylefly/wechat-cli)
 
-聊天记录 · 合并记录展开 · 联系人 · 会话 · 收藏 · 统计 · 导出
+聊天记录 · 联系人 · 会话 · 收藏 · 统计 · 导出
 
-[English](README.md)
+[主文档（中文）](README.md)；本文件为同内容中文副本。
 
 </div>
 
@@ -19,9 +19,9 @@
 ## ✨ 功能亮点
 
 - **🚀 开箱即用** — `npm install -g` 一键安装，无需 Python
-- **📦 12 个命令** — sessions、history、records、search、contacts、members、stats、export、favorites、unread、new-messages、init
+- **📦 11 个命令** — sessions、history、search、contacts、members、stats、export、favorites、unread、new-messages、init
 - **🤖 AI 优先** — 默认 JSON 输出，专为 LLM Agent 工具调用设计
-- **🔒 全程本地** — SQLCipher 即时解密，数据不出本机
+- **🔒 本地查询** — SQLCipher 即时解密；查询路径不主动上传，AI 集成和输出转发需自行审查隐私风险
 - **📊 丰富统计** — 发言排行、消息类型分布、24 小时活跃图
 - **📝 灵活导出** — Markdown 或纯文本，支持时间范围过滤
 
@@ -31,35 +31,43 @@
 
 AI Agent 请直接移步到“安装（给 Agent 看）”
 
-### npm（推荐）
+`pyproject.toml` 与 npm 包配置的工作区版本为 **0.3.0，尚未发布**。下述新密钥流程对应当前源码，不能假定 npm 或 PyPI 已发布包包含这些功能；顶部版本徽章反映注册表版本，而非工作区发布状态。
 
-```bash
-npm install -g @canghe_ai/wechat-cli
-```
-
-> 目前提供 **macOS arm64** 二进制。其他平台可使用下方 pip 安装。欢迎提交其他平台二进制 PR。
-
-**更新到最新版本：**
-
-```bash
-npm update -g @canghe_ai/wechat-cli
-```
-
-### pip
-
-```bash
-pip install wechat-cli
-```
-
-需要 Python >= 3.10。
-
-### 从源码安装
+需要 **Python >= 3.10**。在仓库目录使用虚拟环境，避免将系统 Python 或旧版全局命令误当作当前版本：
 
 ```bash
 git clone https://github.com/freestylefly/wechat-cli.git
 cd wechat-cli
-pip install -e .
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+wechat-cli --version
 ```
+
+请先确认 `python3 --version` 满足要求；Windows 使用对应虚拟环境的激活方式（如 PowerShell 的 `.venv\Scripts\Activate.ps1`）。
+
+### 已发布包安装与更新
+
+以下命令安装注册表中的已发布版本，不代表安装当前尚未发布的 0.3.0：
+
+```bash
+npm install -g @canghe_ai/wechat-cli
+npm update -g @canghe_ai/wechat-cli
+
+# 使用满足版本要求的 Python 环境
+python -m pip install wechat-cli
+```
+
+npm 需要 Node.js >= 14。`optionalDependencies` 声明了 `darwin-arm64`、`darwin-x64`、`linux-arm64`、`linux-x64`、`win32-x64` 五个平台包，**不代表五个平台二进制均已构建或发布**，也不代表密钥提取已在全部平台验证。
+
+`npm/scripts/build.py` 使用 PyInstaller **只构建当前主机平台与架构**，不交叉编译。构建需在各目标主机安装构建依赖：
+
+```bash
+python -m pip install -e '.[build]'
+python npm/scripts/build.py
+```
+
+构建仅捆绑源码与配置，不复用旧预编译 macOS helper；macOS helper 的编译签名须单独显式授权。
 
 ---
 
@@ -67,75 +75,96 @@ pip install -e .
 
 直接将在你的 Claude Code 或者 OpenClaw 中输入以下提示即可：
 
-```bash
-帮我配置并安装：npm install -g @canghe_ai/wechat-cli
+```text
+请在仓库内使用 Python >= 3.10 创建虚拟环境并执行 python -m pip install -e .。
+只运行只读诊断；未经我明确授权，不要读取微信内存、编译签名 helper 或保存密钥。
+不要重签、复制、启动或重启官方微信，也不要关闭 SIP。
 ```
 
-比如在 Claude Code 中输入：
+下图保留作为 AI 工具安装交互示意，其中旧安装命令不代表当前工作区版本已发布：
 
-![install-claude-code-1](image/install-claude-code-1.png)
-
-注意：请先确保有 node.js 环境。没有的话可以让你的 cc 安装环境。
+![AI 工具安装交互示意](image/install-claude-code-1.png)
 
 ## 🚀 快速开始
 
 ### 第一步 — 初始化
 
-先执行只读检查；它不会读取微信进程内存：
+确保微信正在运行，然后：
 
 ```bash
-wechat-cli doctor
-wechat-cli init --dry-run
+# macOS/Linux: 可能需要 sudo 权限
+sudo wechat-cli init
+
+# Windows: 在有足够权限的终端中运行
+wechat-cli init
+wechat-cli keys check
+
+# 明确导入已有有效密钥；这是旧工具路径示例，不是自动导入
+wechat-cli init --keys ~/.wx-cli/all_keys.json
+
+# 目标密钥已经存在时，明确允许替换并安全备份
+wechat-cli init --keys ~/.wx-cli/all_keys.json --force
 ```
 
-`init` 默认也只显示计划，不再自动扫描进程内存。推荐由经过审计的独立 helper 生成密钥文档，并仅通过标准输入导入：
+默认状态目录为 `~/.wechat-cli/`，配置为 `config.json`，密钥为 `all_keys.json`。导入会验证当前数据库首页 HMAC；无有效密钥或存在无效密钥时拒绝覆盖。已有目标需 `--force`，旧配置与密钥保存为对应 `.bak`，采用私有临时文件与原子替换；`--force` 不触发提取。
+
+可通过全局 `--config`（须放在子命令之前）或 `WECHAT_CLI_CONFIG` 指定配置，通过 `--db-dir` 指定账号的 `db_storage`：
 
 ```bash
-trusted-wechat-key-helper | wechat-cli keys import --stdin
+wechat-cli --config ~/.wechat-cli/config.json init --db-dir "/你的账号路径/db_storage"
+wechat-cli keys check --db-dir "/你的账号路径/db_storage" --keys ~/.wx-cli/all_keys.json
 ```
 
-导入时每个密钥都必须通过对应真实数据库首页的 HMAC 校验，之后才会保存到 `~/.wechat-cli/`。新配置与密钥先写入独立 generation，完整读回后才原子切换。Windows 使用 CurrentUser DPAPI，macOS 使用登录钥匙串，Linux 使用 Secret Service；系统密钥库不可用时默认拒绝写入明文密钥。
+多个账号必须明确选择；交互终端会提示选择，非交互环境须传入 `--db-dir`，不会默认选择第一个账号。目录修改时间可辅助辨认，但不应据此保证当前登录身份。
 
-内存扫描属于高风险兼容路径，必须同时使用 `--scan-memory --confirm-memory-scan`，并且客户端平台、精确版本、有效发布者签名和扫描算法必须存在于已验收能力清单；未知版本会在申请进程内存读取权限前停止。目前能力清单没有已验收版本，因此不会执行内存扫描。
+以下图片保留为旧界面的初始化交互、账号选择与目录定位示意；旧提示中的自动提取或提权流程不适用于当前版本：
 
-从旧版本升级且已有 `~/.wechat-cli/all_keys.json` 时，执行 `wechat-cli init --force` 迁移；默认不会继续静默使用旧版明文密钥文件。
+![初始化交互示意](image/init-claude-code-1.png)
 
-![init-claude-code-1](image/init-claude-code-1.png)
+![多账号选择示意](image/init-claude-code-3.png)
 
-macOS/Linux 扫描 helper 请求提权时，系统可能要求输入密码：
+![数据目录定位示意](image/init-claude-code-4.png)
 
-![init-claude-code-code-2](image/init-claude-code-2.png)
+#### macOS：磁盘访问与内存访问是两类权限
 
-特别注意，如果你本地有登录微信多个账号，会有多份数据需要你做选择，选择你当前登录的微信账号（默认是第一个）：
+若终端无法读取微信数据目录，请检查 **系统设置 → 隐私与安全性 → 完全磁盘访问权限**，按需授权实际使用的终端应用（Terminal、iTerm2 或 IDE）。此权限**不等于**获取进程内存访问权限。
 
-![init-claude-code-3](image/init-claude-code-3.png)
+`task_for_pid` 仍可能被 **SIP、AMFI 或用户权限**拒绝，即使自己的 helper 签名验证通过且 `debugger: true`。权限拒绝不是自动绕过的理由：工具不会自动重签官方微信、关闭 SIP、启动或重启微信。
 
-这里不确定自己现在的登录微信号，可以找到该文件夹，然后按照修改时间排序，你就可以看到了。（）
+### 可选步骤 — 明确授权密钥诊断与提取
 
-![init-claude-code-4](image/init-claude-code-4.png)
+已有可用密钥优先导入，不必执行此步骤。只有提取或内存探针需要微信进程已经运行；工具不会替你启动、登录或重启。
 
-#### macOS：提前开启终端的完全磁盘访问权限
+```bash
+# 只读检查覆盖计数与平台能力，不读取进程内存或创建解密缓存
+wechat-cli keys check
 
-在执行 `init` 之前，请确保已为终端开启**完全磁盘访问权限**：
+# 仅 macOS：显式编译并签名本工具自己的新 helper Bundle，不运行探针
+wechat-cli keys prepare --allow-helper-build
 
-1. 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限**
-2. 添加你使用的终端应用（如 Terminal、iTerm2 或 IDE 内置终端）
-3. 开启后重启终端
+# 显式授权探针；只输出聚合诊断，不收集候选密钥
+wechat-cli keys probe --allow-memory-read
 
-未开启此权限会导致工具无法访问微信数据目录，密钥提取将失败。
+# 显式授权提取；仅在内存中提取并验证，未加 --save 不落盘保存密钥或配置
+wechat-cli keys extract --allow-memory-read --method auto
 
-#### macOS 遇到 `task_for_pid failed` 错误？
+# 验证后明确保存有效密钥并更新配置；已有文件先安全备份
+wechat-cli keys extract --allow-memory-read --method auto --save
+```
 
-在某些 macOS 系统上，即使使用了 `sudo`，`init` 也可能报 `task_for_pid failed`。这是 macOS 的安全策略限制了进程内存访问。
+- `keys prepare --allow-helper-build` 需要 **Xcode 命令行工具**（`xcrun clang` 与系统 `codesign`），只编译签名本工具自己的新 Bundle，不复制或重签微信，不运行探针。
+- `keys probe --allow-memory-read` 在 macOS 返回数据库/内存聚合计数与签名诊断；Windows/Linux 仅检测只读内存访问权限及区域计数。各平台均不收集、返回或保存候选密钥。
+- `keys extract` 需要 `--allow-memory-read`；默认只在内存中提取并进行数据库首页 HMAC 验证，输出覆盖计数而非原始密钥。只有 `--save` 才写密钥及配置，并备份已有文件；无有效结果或发现无效候选时不保存。
+- `extract` 支持 `--db-dir`、`--pid`、`--method`、`--timeout`、`--allow-memory-read`、`--save`；`probe` 支持 `--db-dir`、`--pid`、`--allow-memory-read`。`--timeout` 默认 120 秒，允许 1–600 秒，**仅限制 macOS helper 和 Linux GDB 等待，不限制 Windows 扫描或 Linux 传统扫描**。
+- `--method frida` 虽保留在命令选项中，但当前明确拒绝执行：独立副本的数据库写入隔离与安全路由尚未验证，为保护官方数据库不支持 Frida。可选依赖存在不代表此流程可用。
 
-WeChat CLI 会失败关闭并保留原始 `WeChat.app`，不会自动重签、注入或修改第三方应用。调试权限如确有必要，必须由设备管理员独立评估并显式操作。当前仓库内置的 arm64 扫描器是历史产物；在 macOS 上从当前 C 源码重建并通过脱敏产物门禁前，CLI 会拒绝执行它。仓库目前没有 x86_64 产物。
+**微信升级、退出后重新登录或切换账号后，旧密钥可能失效。请先运行 `wechat-cli keys check`，根据覆盖与 HMAC 结果再决定重新导入或显式提取；不能保证旧配置和密钥继续可用。**
 
 ### 第二步 — 开始使用
 
 ```bash
 wechat-cli sessions                        # 最近会话
 wechat-cli history "张三" --limit 20       # 聊天记录
-wechat-cli records "张三" --format text    # 展开合并聊天记录
 wechat-cli search "截止日期" --chat "项目组" # 搜索消息
 ```
 
@@ -143,7 +172,7 @@ wechat-cli search "截止日期" --chat "项目组" # 搜索消息
 
 ## 🤖 AI 工具集成
 
-WeChat CLI 专为 AI Agent 设计，所有命令默认输出结构化 JSON。
+WeChat CLI 面向 AI 工具集成，查询与诊断通常默认输出结构化 JSON；`export` 使用 Markdown 或纯文本导出。
 
 ### Claude Code
 
@@ -157,7 +186,6 @@ WeChat CLI 专为 AI Agent 设计，所有命令默认输出结构化 JSON。
 常用命令：
 - `wechat-cli sessions --limit 10` — 列出最近会话
 - `wechat-cli history "名称" --limit 20 --format text` — 读取聊天记录
-- `wechat-cli records "名称" --limit 5 --format text` — 展开合并聊天记录
 - `wechat-cli search "关键词" --chat "聊天名"` — 搜索消息
 - `wechat-cli contacts --query "名称"` — 搜索联系人
 - `wechat-cli unread` — 显示未读会话
@@ -173,7 +201,7 @@ WeChat CLI 专为 AI Agent 设计，所有命令默认输出结构化 JSON。
 
 ### OpenClaw / MCP 集成
 
-WeChat CLI 兼容任何能执行 shell 命令的 AI 工具：
+WeChat CLI 可由能执行命令行的 AI 工具调用：
 
 ```bash
 # 获取最近会话
@@ -181,9 +209,6 @@ wechat-cli sessions --limit 5
 
 # 读取指定聊天
 wechat-cli history "张三" --limit 30 --format text
-
-# 展开合并聊天记录
-wechat-cli records "张三" --limit 5 --format text
 
 # 带过滤条件搜索
 wechat-cli search "报告" --type file --limit 10
@@ -215,19 +240,6 @@ wechat-cli history "张三" --format text
 ```
 
 **选项：** `--limit`、`--offset`、`--start-time`、`--end-time`、`--type`、`--format`
-
-### `records` — 合并聊天记录展开
-
-展开微信“合并聊天记录”卡片里的内层消息。
-嵌套的合并聊天记录会自动递归展开。
-
-```bash
-wechat-cli records "张三"                         # 最近 20 条合并聊天记录
-wechat-cli records "张三" --limit 5 --format text
-wechat-cli records "群聊" --start-time "2026-04-01" --output records.json
-```
-
-**选项：** `--limit`、`--offset`、`--scan-limit`、`--start-time`、`--end-time`、`--format`、`--output`
 
 ### `search` — 搜索消息
 
@@ -265,12 +277,12 @@ wechat-cli stats "张三" --start-time "2026-04-01" --end-time "2026-04-03"
 wechat-cli stats "AI交流群" --format text
 ```
 
-返回：消息总数、类型分布、发言 Top 10、24 小时活跃分布。
+返回：消息总数、类型分布、发言前 10 名、24 小时活跃分布。
 
 ### `export` — 导出聊天记录
 
 ```bash
-wechat-cli export "张三" --format markdown              # 输出到 stdout
+wechat-cli export "张三" --format markdown              # 输出到标准输出
 wechat-cli export "张三" --format txt --output chat.txt  # 输出到文件
 wechat-cli export "群聊" --start-time "2026-04-01" --limit 1000
 ```
@@ -285,7 +297,7 @@ wechat-cli favorites --type article        # 只看文章
 wechat-cli favorites --query "计算机网络"    # 搜索收藏
 ```
 
-**类型：** text、image、article、card、video
+**类型：** `text`（文本）、`image`（图片）、`article`（文章）、`card`（卡片）、`video`（视频）
 
 ### `unread` — 未读会话
 
@@ -324,23 +336,29 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 
 ---
 
-## 💻 系统要求
+## 💻 系统要求与平台边界
 
-- **macOS** ≥ 26.3.1
-- **微信 Mac 版** ≤ 4.1.8.100
+- 源码查询需要 Python >= 3.10、可读取的本地数据库及通过验证的密钥。读取加密数据库和内存的系统权限须分别满足。
+- macOS helper 支持 `arm64`、`x86_64` 构建；Windows 扫描需要 64 位 Windows Python。实现存在不等于全部微信/系统版本兼容。
+- 历史环境记录包括 macOS 26.3.1、微信 Mac 版 4.1.8.100，**不是最低/最高兼容版本保证**。当前版本的提取能力受微信内存布局、架构与系统安全策略影响。
 
-> macOS 老版本或更新的微信版本可能不兼容。
+| 平台 | 显式提取方法 | 限制 |
+|------|--------------|------|
+| macOS（Apple Silicon / Intel） | `auto` / `config` | 两者使用自己的 helper 读取配置候选并验证；需先显式构建，`task_for_pid` 可能被拒绝，不自动重签或重启 |
+| Windows（64 位） | `auto` / `config` / `legacy` | `config` 扫描配置；`auto` 先配置扫描，未覆盖部分回退传统 `legacy`；`legacy` 仅传统扫描，`--timeout` 不作用于 Windows |
+| Linux | `auto` / `legacy` / `gdb` | `auto` 等同传统 `legacy`，读取 `/proc/<pid>/mem`，不会自动调用 ptrace/GDB；仅显式 `gdb` 附加捕获，**GDB 当前仅支持 x86_64，不支持 ARM64 参数布局** |
 
----
+Linux 权限以实际打开结果为准，不是一律要求 root；工具不自动调整 ptrace 策略或权限。显式 GDB 需要已安装 GDB 与附加权限，会临时附加并暂停目标，通过断点等待登录期密钥计算。若需触发重新登录，由使用者自行操作，不会自动退出登录、登录或启动微信：
 
-## 🖥️ 平台支持
+```bash
+# Linux：明确选择传统扫描
+wechat-cli keys extract --allow-memory-read --method legacy
 
-| 平台 | 状态 | 说明 |
-|------|------|------|
-| macOS (Apple Silicon) | ⚠️ 需重建 | 历史 arm64 产物被安全门禁拒绝，须从当前源码重建 |
-| macOS (Intel) | ❌ 未提供 | 仓库没有 x86_64 二进制 |
-| Windows | ⚠️ 查询/导入可用 | 内存扫描须命中已验收的精确版本能力清单 |
-| Linux | ⚠️ 查询/导入可用 | 内存扫描须命中已验收的精确版本能力清单 |
+# 仅 Linux x86_64：明确授权 GDB，默认仍不保存密钥
+wechat-cli keys extract --allow-memory-read --method gdb --timeout 120
+```
+
+npm 的 `linux-arm64` 包声明不能作为 ARM64 GDB 可用的依据，也不能作为该平台二进制已发布或实机验证通过的依据。
 
 ---
 
@@ -348,23 +366,49 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 
 微信将聊天数据存储在本地的 SQLCipher 加密 SQLite 数据库中。WeChat CLI：
 
-1. **受控取得密钥** — 默认使用受信 helper 标准输入导入并以真实数据库页校验；内存扫描仅限已验收版本
-2. **即时解密** — 透明页级 AES-256-CBC 解密；解密缓存只存于本次进程的私有目录，正常退出时删除
-3. **本地查询** — 所有数据留在本机，无需网络访问
+1. **验证或获取密钥** — `init` / `keys check` 默认只读验证；明确 `--keys` 导入，或授权 `keys extract --allow-memory-read`，再以 `--save` 决定是否保存。
+2. **即时解密** — 校验并执行页级 AES-256-CBC 解密，缓存位于 `~/.cache/wechat-cli/`，按账号数据库目录与密钥集隔离命名空间，再按每库身份校验，避免跨账号/密钥复用。
+3. **处理 WAL** — 校验 WAL 头部与帧的滚动校验和，只应用最后提交边界之前的已提交帧，按提交页数截断；无效或变化中的数据库/WAL 不作为可信缓存发布。
+4. **本地查询** — 查询与解密不需要上传数据；会写本工具的解密缓存、状态文件及显式指定的导出文件，不能把“读取源数据库”理解为整个工具零写入。
 
-### 密钥与缓存安全边界
+### 敏感文件
 
-- 初始化结果保存在 `~/.wechat-cli/generations/<id>/`，`active.json` 只在配置与密钥全部读回成功后切换。
-- `doctor`、`init --dry-run` 和默认 `init` 不会读取微信进程内存；未知客户端版本在申请进程内存读取权限前失败关闭。
-- 初始化和扫描日志只显示匹配状态、数据库路径和密钥数量，不回显完整密钥。
-- Windows 使用 CurrentUser DPAPI 并显式收紧 NTFS ACL；macOS 使用登录钥匙串；Linux 使用 Secret Service。若系统密钥库不可用，默认失败关闭。仅可通过 `WECHAT_CLI_ALLOW_PLAINTEXT_KEYS=1` 显式启用兼容明文文件后端。
-- 解密前先复制稳定的 DB/WAL 快照；SQLCipher 页 HMAC、SQLite WAL checksum 与最后提交帧均通过后才应用。明文缓存位于带独占租约的 `cache/run-*`；启动时只清理确认无人持锁的规范遗留目录。
+密钥、备份和明文缓存均应视为敏感数据，不要提交仓库或发送给 AI 服务。私有保存使用文件权限 `600`、新建目录 `700`；缓存目录收紧为 `700`，缓存文件为 `600`。Windows 密钥/配置保存使用 `icacls` 移除继承 ACL 并授予当前登录身份权限，不能只依赖 POSIX 权限数字判断安全。已有状态目录、其他状态文件和导出文件仍需自行检查访问控制，并妥善管理备份与明文缓存。
+
+---
+
+## 回归与验证范围
+
+安装当前源码与依赖后可运行：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+当前测试源码包含 **99 个测试项**，主要使用合成数据库/内存数据与模拟（mock），覆盖命令授权、平台路由、密钥验证、缓存和 WAL 等边界；测试项数量或通过结果**不代表全部平台与微信版本兼容**。
+
+### 2026-10-14 macOS 实机验证
+
+验证环境：**macOS 26.6（25G72）、Apple Silicon arm64、微信 4.1.15（270102）**。直接执行本仓库源码，不调用外部 `wx`、旧预编译 helper 或 `/tmp/wechat4mac`。
+
+| 验证项 | 实际结果 |
+|--------|----------|
+| 独立 helper 编译与签名 | `keys prepare --allow-helper-build` 成功；签名验证通过，`debugger: true` |
+| 实际内存探针 | `task_port: true`、`scan_complete: true`；发现 54 个 XOR hex 模式，传统明文 hex 模式为 0；不收集候选密钥 |
+| 实际密钥提取 | `keys extract --method config --allow-memory-read --timeout 120` 成功，**22/22 个数据库首页 HMAC 验证通过**，无缺失或无效项，`saved: false` |
+| 微信退出与重新打开 | AppleScript 退出请求返回“用户已取消”（错误 -128），但后续检查确认原进程已退出；未强制终止，随后正常重新打开微信并确认新进程 |
+| 重新打开后内存提取 | 对新进程再次执行无落盘 `config` 提取，约 72 秒完成，**22/22 个数据库首页 HMAC 验证通过**，`saved: false`；已有密钥只读检查也为 22/22 |
+| 回归测试 | **99 项全部通过**；仍以合成/mock 边界测试为主 |
+
+重启前探针与提取两步合计约 127 秒，重新打开后的提取约 72 秒。候选仅通过匿名通道传递，不输出原始密钥、不使用 `--save`，未调用聊天查询或直接修改源数据库。测试后微信二进制摘要与严格签名验证结果不变，现有配置和两份密钥文件摘要不变，探针子进程已回收。工具仅编译并签名自己的 helper，不对微信 App 重新签名；微信自身的正常运行仍会更新数据库。
+
+**重要限制：本机微信在测试前就已有 ad-hoc 签名、`get-task-allow: true` 且未开启 App Sandbox；SIP 保持启用。这不是原始官方签名微信的内存权限验证，也不能推导出所有 4.x 版本可提取。** 原始官方签名环境仍可能被系统拒绝；Windows/Linux 本轮未进行实机提取。已有密钥 22/22 验证通过与本轮独立内存提取成功是两项不同证据，不代表所有消息内容、系统版本或账号都已验证。
 
 ---
 
 ## 📄 开源协议
 
-[Apache License 2.0](LICENSE)
+[Apache 2.0 开源协议](LICENSE)
 
 ---
 
@@ -375,7 +419,10 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 - **只读不写** — 本工具仅读取本地存储的数据，不会发送、修改或删除任何消息
 - **数据不出本机** — 所有数据仅在你本机处理，不会上传至任何云端服务器
 - **不破坏微信生态** — 本工具不会干扰微信正常运行，不会自动化任何操作，不违反微信使用协议
-- **风险自担** — 本项目仅供个人学习研究使用，使用者需确保遵守当地法律法规
+- **操作边界** — 查询路径以读取本地源数据库为目标，不提供消息发送、修改或删除功能，但不作“任何情况下绝不修改消息”的绝对保证。本工具会写自身配置、密钥（显式保存）、备份、缓存、增量状态及导出文件；显式 GDB 会临时暂停微信进程，不能保证完全不影响运行。
+- **本地处理与外部集成** — 查询/解密路径本地处理数据，不主动上传；安装下载、徽章/图片加载以及 AI 工具或使用者转发输出可能涉及网络与第三方服务，应自行审查隐私风险。
+- **尊重系统保护** — 不自动重签官方微信、关闭 SIP 或重启微信；当前不支持未验证隔离与路由的 Frida 独立副本流程，不将权限拒绝视为绕过授权的依据。
+- **法律与账号风险自担** — 仅对自己有权访问的数据使用本工具，并自行确认符合当地法律、隐私要求及微信相关协议。本项目不保证账号安全、不保证不会封号，也不承诺所有平台和微信版本均可用。
 
 ---
 
@@ -383,8 +430,10 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 
 本项目基于 [wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt) 开发，该仓库提供了微信数据库解密和数据解析的核心能力。
 
+微信 4.x 密钥获取参考 [wechat4mac](https://github.com/444167838yhq-gif/wechat4mac) 的签名探针和配置候选验证，以及 [wcdb-key-tool](https://github.com/TANGandXUE/wcdb-key-tool) 的 Linux 捕获与派生逻辑；相关移植源码保留原许可声明。另研究了 [wechat4-macos-frida-export](https://github.com/TimFang4162/wechat4-macos-frida-export) 的 Gadget 方案，但本项目未启用未验证的数据写入隔离流程。
+
 ---
 
-## ⭐ Star History
+## ⭐ 星标历史
 
-[![Star History Chart](https://api.star-history.com/svg?repos=freestylefly/wechat-cli&type=Date)](https://star-history.com/#freestylefly/wechat-cli&Date)
+[![星标历史图](https://api.star-history.com/svg?repos=freestylefly/wechat-cli&type=Date)](https://star-history.com/#freestylefly/wechat-cli&Date)

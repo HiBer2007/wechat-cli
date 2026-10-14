@@ -1,100 +1,97 @@
-"""init 命令 — 显式授权后扫描并以 generation 原子初始化。"""
+"""只读初始化诊断；显式导入现有有效密钥。"""
 
+import json
 import os
 
 import click
 
-from ..core.config import CONFIG_FILE, KEYS_FILE, STATE_DIR, auto_detect_db_dir
-from ..core.secure_files import ensure_private_directory, redact_sensitive_text
-from ..core.state import commit_generation, resolve_active_generation, state_lock
-from ..keys.capabilities import evaluate_scan_capability
+from ..core.config import CONFIG_FILE, auto_detect_db_dir
+from ..core.key_utils import load_keys, private_write_json, validate_keys
 
 
-def _resolve_db_dir(db_dir):
-    if db_dir is None:
-        db_dir = auto_detect_db_dir()
-        if db_dir is None:
-            raise click.ClickException(
-                "[WXCLI_DB_NOT_FOUND] 未能自动检测微信数据目录，请使用 --db-dir 指定"
-            )
-    db_dir = os.path.abspath(db_dir)
-    if not os.path.isdir(db_dir):
-        raise click.ClickException(f"[WXCLI_DB_NOT_FOUND] 目录不存在: {db_dir}")
-    return db_dir
+def initialization_paths(ctx, db_dir=None):
+    config_path = (ctx.find_root().params.get("config_path") or CONFIG_FILE)
+    config_path = os.path.abspath(os.path.expanduser(config_path))
+    cfg = {}
+    if os.path.isfile(config_path):
+        with open(config_path, encoding="utf-8") as handle:
+            cfg = json.load(handle)
+        if not isinstance(cfg, dict):
+            raise ValueError("配置必须为 JSON 对象")
+    state_dir = os.path.dirname(config_path)
+    directory = db_dir or cfg.get("db_dir") or auto_detect_db_dir()
+    if not directory:
+        raise ValueError("未检测到数据库目录，请通过 --db-dir 指定")
+    directory = os.path.expanduser(directory)
+    if not os.path.isabs(directory):
+        directory = os.path.join(state_dir, directory) if not db_dir else os.path.abspath(directory)
+    if not os.path.isdir(directory):
+        raise ValueError("数据库目录不存在")
+    key_path = os.path.expanduser(cfg.get("keys_file") or os.path.join(state_dir, "all_keys.json"))
+    if not os.path.isabs(key_path):
+        key_path = os.path.join(state_dir, key_path)
+    return config_path, os.path.realpath(directory), key_path, cfg
 
 
-def _render_scan_plan(db_dir, capability):
-    identity = capability["identity"]
-    click.echo("初始化计划（只读，尚未读取微信进程内存）")
-    click.echo(f"  数据目录: {db_dir}")
-    click.echo(f"  客户端: {identity['executable']} {identity['client_version']}")
-    click.echo(f"  发布者: {identity['publisher']}")
-    click.echo(f"  扫描能力: {'已验收' if capability['supported'] else '未验收'}")
-    click.echo(f"  结果代码: {capability['reason_code']}")
+def _inside_directory(directory, path):
+    directory, path = os.path.realpath(directory), os.path.realpath(path)
+    try:
+        return os.path.commonpath([directory, path]) == directory
+    except ValueError:
+        return False  # Windows 不同盘符不可能包含彼此。
+
+
+def save_initialization(config_path, db_dir, key_path, cfg, valid):
+    if any(_inside_directory(db_dir, path) for path in (config_path, key_path)):
+        raise ValueError("配置和密钥不能写入源数据库目录")
+    targets = [config_path, key_path, config_path + ".bak", key_path + ".bak"]
+    for index, path in enumerate(targets):
+        for other in targets[index + 1:]:
+            if (os.path.realpath(path) == os.path.realpath(other)
+                    or (os.path.exists(path) and os.path.exists(other)
+                        and os.path.samefile(path, other))):
+                raise ValueError("配置、密钥及其备份不能指向同一个文件")
+    # 提前检查配置目标，避免密钥发布后才发现明显非法路径。
+    if os.path.islink(config_path) or os.path.isdir(config_path):
+        raise ValueError("配置目标必须为普通文件路径")
+    had_keys = os.path.exists(key_path)
+    private_write_json(key_path, valid)
+    cfg = {**cfg, "db_dir": db_dir, "keys_file": key_path}
+    try:
+        private_write_json(config_path, cfg)
+    except BaseException:
+        # 配置发布失败时回滚密钥，不留下旧账号配置配新账号密钥。
+        if had_keys:
+            os.replace(key_path + ".bak", key_path)
+        else:
+            os.unlink(key_path)
+        raise
 
 
 @click.command()
-@click.option("--db-dir", default=None, help="微信数据目录路径（默认自动检测）")
-@click.option("--force", is_flag=True, help="替换已有初始化状态")
-@click.option("--dry-run", is_flag=True, help="只显示计划，不读进程内存且不写状态")
-@click.option("--scan-memory", is_flag=True, help="明确请求读取微信进程内存")
-@click.option(
-    "--confirm-memory-scan",
-    is_flag=True,
-    help="确认已知晓进程内存扫描可能触发客户端安全告警",
-)
-def init(db_dir, force, dry_run, scan_memory, confirm_memory_scan):
-    """初始化 wechat-cli；默认只做安全预检，不会扫描进程内存。"""
-    if hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
-        raise click.ClickException(
-            "[WXCLI_ROOT_SESSION_DENIED] 请以普通用户运行；仅扫描 helper 可请求 sudo"
-        )
-
-    db_dir = _resolve_db_dir(db_dir)
-    capability = evaluate_scan_capability()
-    _render_scan_plan(db_dir, capability)
-
-    if dry_run:
-        return
-    if not scan_memory:
-        click.echo(
-            "\n未执行扫描。推荐将受信 helper 的 JSON 输出通过 "
-            "wechat-cli keys import --stdin 导入。"
-        )
-        click.echo("如确需内存扫描，必须同时使用 --scan-memory --confirm-memory-scan。")
-        click.get_current_context().exit(2)
-    if not confirm_memory_scan:
-        raise click.ClickException(
-            "[WXCLI_SCAN_CONFIRMATION_REQUIRED] 缺少 --confirm-memory-scan"
-        )
-    if not capability["supported"]:
-        raise click.ClickException(
-            "[WXCLI_SCAN_UNSUPPORTED_CLIENT] 当前客户端版本/发布者没有通过真实环境验收；"
-            "已在申请进程内存读取权限前停止"
-        )
-
-    ensure_private_directory(STATE_DIR, tighten_existing=True)
-    with state_lock(STATE_DIR):
-        active = resolve_active_generation(STATE_DIR)
-        legacy_ready = os.path.exists(CONFIG_FILE) and os.path.exists(KEYS_FILE)
-        if active and not force:
-            click.echo(f"已初始化（配置: {active}）")
-            click.echo("使用 --force 替换已有状态")
-            return
-        if legacy_ready and not force:
-            raise click.ClickException(
-                "[WXCLI_LEGACY_KEYS_PRESENT] 检测到旧版明文密钥状态；使用 --force 迁移"
-            )
-
-        click.echo("\n开始已授权的内存扫描...")
-        try:
-            from ..keys import extract_keys_for_init
-
-            key_document = extract_keys_for_init(db_dir)
-            generation = commit_generation(STATE_DIR, {"db_dir": db_dir}, key_document)
-        except Exception as error:
-            raise click.ClickException(redact_sensitive_text(str(error))) from None
-
-    click.echo("\n[+] 初始化完成")
-    click.echo(f"    配置: {os.path.join(generation, 'config.json')}")
-    click.echo(f"    提取到 {len(key_document)} 个数据库密钥")
+@click.option("--db-dir", default=None, help="微信数据库目录（默认检测，多个账号需明确选择）")
+@click.option("--keys", "source_keys", type=click.Path(exists=True, dir_okay=False), help="明确导入已有密钥，例如 ~/.wx-cli/all_keys.json")
+@click.option("--force", is_flag=True, help="允许替换现有密钥（旧文件安全备份）；不触发提取")
+@click.pass_context
+def init(ctx, db_dir, source_keys, force):
+    """默认只读检查；提供 --keys 才导入，不扫描内存或重签微信。"""
+    try:
+        config_path, directory, key_path, cfg = initialization_paths(ctx, db_dir)
+        if source_keys is not None:
+            if os.path.exists(key_path) and not force:
+                raise ValueError("目标密钥已存在，需 --force 明确替换并备份")
+            valid, report = validate_keys(load_keys(source_keys), directory)
+            if not valid or report["invalid_count"]:
+                raise ValueError("导入密钥未通过首页 HMAC 验证；未覆盖现有配置")
+            save_initialization(config_path, directory, key_path, cfg, valid)
+            click.echo(json.dumps({"initialized": True, **report}, ensure_ascii=False))
+        else:
+            from ..keys.common import collect_db_files
+            rows, _ = collect_db_files(directory)
+            report = {"database_count": len(rows), "valid_count": 0}
+            if os.path.isfile(key_path):
+                _, report = validate_keys(load_keys(key_path), directory)
+            click.echo(json.dumps({"initialized": bool(report["valid_count"]), **report}, ensure_ascii=False))
+            click.echo("默认只读。导入: wechat-cli init --keys ~/.wx-cli/all_keys.json；提取: wechat-cli keys extract --allow-memory-read --save", err=True)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from None

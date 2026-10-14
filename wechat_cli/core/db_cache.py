@@ -1,228 +1,183 @@
-"""解密数据库缓存 — 稳定快照、进程租约和退出清理。"""
+"""私有解密缓存 — 按数据库目录、密钥集和每库身份隔离。"""
 
 import hashlib
+import json
+import ntpath
 import os
-import re
-import shutil
-import time
-import uuid
+import stat
+import tempfile
 
-from .crypto import decrypt_wal, full_decrypt
-from .key_document import DatabaseKeyProvider
-from .key_utils import _is_safe_rel_path
-from .secure_files import ensure_private_directory
+from .crypto import PAGE_SZ, SALT_SZ, full_decrypt, decrypt_wal
+from .key_utils import get_key_info
 
 
-_RUN_DIR_RE = re.compile(r"^run-[0-9]+-[0-9a-f]{32}$")
-_SNAPSHOT_ATTEMPTS = 3
+def _digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
-def _lock_descriptor(descriptor, *, nonblocking):
-    if os.name == "nt":
-        import msvcrt
-
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        if os.fstat(descriptor).st_size == 0:
-            os.write(descriptor, b"0")
-            os.fsync(descriptor)
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
-        msvcrt.locking(descriptor, mode, 1)
-    else:
-        import fcntl
-
-        mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-        fcntl.flock(descriptor, mode)
+def _private_directory(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or (hasattr(os, 'getuid') and st.st_uid != os.getuid()):
+        raise ValueError("缓存目录不是当前用户拥有的真实目录")
+    os.chmod(path, 0o700)
 
 
-def _unlock_descriptor(descriptor):
-    if os.name == "nt":
-        import msvcrt
-
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-
-
-def _source_signature(path):
+def _private_file(path):
     try:
-        stat = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    if os.path.islink(path) or not os.path.isfile(path):
-        raise ValueError("数据库源必须是普通文件且不能是符号链接")
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-
-
-def _cleanup_stale_runs(cache_root):
-    for name in os.listdir(cache_root):
-        if not _RUN_DIR_RE.fullmatch(name):
-            continue
-        run_dir = os.path.join(cache_root, name)
-        if os.path.islink(run_dir) or not os.path.isdir(run_dir):
-            continue
-        lease_path = os.path.join(run_dir, ".lease")
-        try:
-            descriptor = os.open(lease_path, os.O_CREAT | os.O_RDWR, 0o600)
-        except OSError:
-            continue
-        acquired = False
-        closed = False
-        try:
-            _lock_descriptor(descriptor, nonblocking=True)
-            acquired = True
-            if os.name == "nt":
-                # UUID 运行目录不会被复用；确认无人持锁后可先关闭再删除。
-                _unlock_descriptor(descriptor)
-                os.close(descriptor)
-                closed = True
-            shutil.rmtree(run_dir)
-        except OSError:
-            pass
-        finally:
-            if acquired and not closed:
-                _unlock_descriptor(descriptor)
-            if not closed:
-                os.close(descriptor)
+        st = os.lstat(path)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or (hasattr(os, 'getuid') and st.st_uid != os.getuid())):
+            return False
+        os.chmod(path, 0o600)
+        return True
+    except OSError:
+        return False
 
 
 class DBCache:
-    def __init__(self, key_provider: DatabaseKeyProvider, db_dir, state_dir):
-        self._key_provider = key_provider
+    CACHE_DIR = os.path.join(os.path.expanduser('~'), '.cache', 'wechat-cli')
+
+    def __init__(self, all_keys, db_dir):
+        self._all_keys = all_keys
         self._db_dir = os.path.realpath(db_dir)
-        self._cache = {}  # rel_key -> (db_sig, wal_sig, key_digest, tmp_path)
-        cache_root = os.path.join(state_dir, "cache")
-        ensure_private_directory(cache_root, tighten_existing=True)
-        _cleanup_stale_runs(cache_root)
-        self._cache_dir = os.path.join(
-            cache_root, f"run-{os.getpid()}-{uuid.uuid4().hex}"
-        )
-        os.mkdir(self._cache_dir, 0o700)
-        self._lease_descriptor = os.open(
-            os.path.join(self._cache_dir, ".lease"), os.O_CREAT | os.O_RDWR, 0o600
-        )
-        _lock_descriptor(self._lease_descriptor, nonblocking=False)
+        self._cache_root = os.path.abspath(self.CACHE_DIR)
+        self._identity = None
+        self._cache = {}
+        _private_directory(self._cache_root)
+        self._set_namespace()
 
-    def _cache_path(self, rel_key):
-        digest = hashlib.sha256(rel_key.encode()).hexdigest()[:24]
-        return os.path.join(self._cache_dir, f"{digest}.db")
+    def _set_namespace(self):
+        keyset = {
+            name: {field: info.get(field) for field in ('enc_key', 'salt')}
+            for name, info in self._all_keys.items()
+            if not name.startswith('_') and isinstance(info, dict)
+        }
+        identity = _digest([self._db_dir, keyset])
+        if identity == self._identity:
+            return
+        self._identity = identity
+        self.CACHE_DIR = os.path.join(self._cache_root, identity)
+        self.MTIME_FILE = os.path.join(self.CACHE_DIR, '_mtimes.json')
+        _private_directory(self.CACHE_DIR)
+        self._cache = {}
+        self._load_persistent_cache()
 
-    def _source_paths(self, rel_key):
-        if not _is_safe_rel_path(rel_key):
-            raise ValueError("数据库相对路径不安全")
-        rel_path = rel_key.replace("\\", "/").replace("/", os.sep)
-        db_path = os.path.realpath(os.path.join(self._db_dir, rel_path))
+    def _db_path(self, rel_key):
+        if not isinstance(rel_key, str) or not rel_key or '\x00' in rel_key:
+            raise ValueError("数据库路径必须为非空相对路径")
+        normalized = rel_key.replace('\\', '/')
+        parts = normalized.split('/')
+        if ntpath.splitdrive(normalized)[0] or normalized.startswith('/') or any(
+            part in ('', '.', '..') for part in parts
+        ):
+            raise ValueError("数据库路径不能为绝对路径或包含路径穿越")
+        path = os.path.realpath(os.path.join(self._db_dir, *parts))
+        if os.path.commonpath([self._db_dir, path]) != self._db_dir:
+            raise ValueError("数据库路径超出配置目录")
+        wal_path = path + '-wal'
+        if os.path.lexists(wal_path) and os.path.realpath(wal_path) != wal_path:
+            raise ValueError("WAL 路径不能为符号链接")
+        return path
+
+    def _cache_path(self, rel_key, fingerprint):
+        return os.path.join(self.CACHE_DIR, _digest([rel_key, fingerprint]) + '.db')
+
+    def _load_persistent_cache(self):
+        if not _private_file(self.MTIME_FILE):
+            return
         try:
-            contained = os.path.commonpath((self._db_dir, db_path)) == self._db_dir
-        except ValueError:
-            contained = False
-        if not contained:
-            raise ValueError("数据库路径越出配置目录")
-        return db_path, db_path + "-wal"
+            with open(self.MTIME_FILE, encoding='utf-8') as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict) or saved.get('version') != 2:
+                return
+            entries = saved.get('entries')
+            if not isinstance(entries, dict):
+                return
+            self._cache = {
+                name: fingerprint for name, fingerprint in entries.items()
+                if isinstance(name, str) and isinstance(fingerprint, str)
+                and len(fingerprint) == 64
+                and all(ch in '0123456789abcdef' for ch in fingerprint)
+            }
+        except (ValueError, OSError):
+            return
 
-    def _stable_snapshot(self, db_path, wal_path, token):
-        snapshot_db = os.path.join(self._cache_dir, f".{token}.encrypted-db")
-        snapshot_wal = os.path.join(self._cache_dir, f".{token}.encrypted-wal")
-        for attempt in range(_SNAPSHOT_ATTEMPTS):
-            before_db = _source_signature(db_path)
-            before_wal = _source_signature(wal_path)
-            if before_db is None:
-                return None
-            try:
-                shutil.copyfile(db_path, snapshot_db)
-                if before_wal is not None:
-                    shutil.copyfile(wal_path, snapshot_wal)
-                elif os.path.exists(snapshot_wal):
-                    os.remove(snapshot_wal)
-                after_db = _source_signature(db_path)
-                after_wal = _source_signature(wal_path)
-                if before_db == after_db and before_wal == after_wal:
-                    return (
-                        snapshot_db,
-                        snapshot_wal if before_wal is not None else None,
-                        before_db,
-                        before_wal,
-                    )
-            except FileNotFoundError:
-                pass
-            if attempt + 1 < _SNAPSHOT_ATTEMPTS:
-                time.sleep(0.05)
-        for path in (snapshot_db, snapshot_wal):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-        raise RuntimeError("数据库或 WAL 持续变化，无法取得一致快照；请稍后重试")
+    def _save_persistent_cache(self):
+        temporary = None
+        try:
+            _private_directory(self.CACHE_DIR)
+            fd, temporary = tempfile.mkstemp(prefix='.metadata-', dir=self.CACHE_DIR)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'version': 2, 'entries': self._cache}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, self.MTIME_FILE)
+        except OSError:
+            pass  # 元数据持久化失败不影响已校验的数据库。
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+
+    @staticmethod
+    def _stamp(path):
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("数据库或 WAL 不是普通文件")
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def _source_fingerprint(self, db_path, key_info, enc_key):
+        db_stamp = self._stamp(db_path)
+        with open(db_path, 'rb') as f:
+            first_page = f.read(PAGE_SZ)
+        if len(first_page) != PAGE_SZ:
+            raise ValueError("数据库首页长度无效")
+        salt = first_page[:SALT_SZ].hex()
+        expected_salt = key_info.get('salt')
+        if expected_salt is not None and bytes.fromhex(expected_salt).hex() != salt:
+            raise ValueError("数据库 salt 已变化，请重新提取密钥")
+        wal_path = db_path + '-wal'
+        try:
+            wal_stamp = self._stamp(wal_path)
+        except FileNotFoundError:
+            wal_stamp = None
+        return _digest([
+            enc_key.hex(), expected_salt, salt, hashlib.sha256(first_page).hexdigest(),
+            db_stamp, wal_stamp,
+        ])
 
     def get(self, rel_key):
-        key_info = self._key_provider.resolve(rel_key)
+        db_path = self._db_path(rel_key)
+        self._set_namespace()
+        key_info = get_key_info(self._all_keys, rel_key)
         if not key_info:
             return None
-        db_path, wal_path = self._source_paths(rel_key)
+        enc_key = bytes.fromhex(key_info['enc_key'])
         try:
-            db_sig = _source_signature(db_path)
-            wal_sig = _source_signature(wal_path)
-        except OSError:
+            fingerprint = self._source_fingerprint(db_path, key_info, enc_key)
+        except FileNotFoundError:
             return None
-        if db_sig is None:
-            return None
+        # 不信任持久化文件中的任何路径，只从当前身份生成目标文件名。
+        path = self._cache_path(rel_key, fingerprint)
+        _private_directory(self.CACHE_DIR)
+        if self._cache.get(rel_key) == fingerprint and _private_file(path):
+            return path
 
-        enc_key = bytes.fromhex(key_info["enc_key"])
-        key_digest = hashlib.sha256(enc_key).digest()
-        if rel_key in self._cache:
-            cached_db, cached_wal, cached_key, cached_path = self._cache[rel_key]
-            if (
-                cached_db == db_sig
-                and cached_wal == wal_sig
-                and cached_key == key_digest
-                and os.path.exists(cached_path)
-            ):
-                return cached_path
-
-        tmp_path = self._cache_path(rel_key)
-        token = hashlib.sha256((rel_key + uuid.uuid4().hex).encode()).hexdigest()[:24]
-        snapshot = self._stable_snapshot(db_path, wal_path, token)
-        if snapshot is None:
-            return None
-        snapshot_db, snapshot_wal, db_sig, wal_sig = snapshot
+        fd, temporary = tempfile.mkstemp(prefix='.database-', dir=self.CACHE_DIR)
+        os.close(fd)
         try:
-            with open(snapshot_db, "rb") as source:
-                database_salt = source.read(16)
-            configured_salt = key_info.get("salt")
-            if configured_salt and database_salt.hex() != configured_salt.lower():
-                raise ValueError("数据库 salt 与密钥引用不匹配")
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            descriptor = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(descriptor)
-            full_decrypt(snapshot_db, tmp_path, enc_key)
-            if snapshot_wal:
-                decrypt_wal(snapshot_wal, tmp_path, enc_key, database_salt)
-        except Exception:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
+            full_decrypt(db_path, temporary, enc_key)
+            decrypt_wal(db_path + '-wal', temporary, enc_key)
+            if self._source_fingerprint(db_path, key_info, enc_key) != fingerprint:
+                raise ValueError("数据库或 WAL 在缓存构建期间发生变化，请重试")
+            os.replace(temporary, path)
         finally:
-            for path in (snapshot_db, snapshot_wal):
-                if path:
-                    try:
-                        os.remove(path)
-                    except FileNotFoundError:
-                        pass
-        self._cache[rel_key] = (db_sig, wal_sig, key_digest, tmp_path)
-        return tmp_path
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        self._cache[rel_key] = fingerprint
+        self._save_persistent_cache()
+        return path
 
     def cleanup(self):
-        self._cache.clear()
-        descriptor = getattr(self, "_lease_descriptor", None)
-        if descriptor is not None:
-            _unlock_descriptor(descriptor)
-            os.close(descriptor)
-            self._lease_descriptor = None
-        if os.path.isdir(self._cache_dir):
-            shutil.rmtree(self._cache_dir)
+        self._save_persistent_cache()
