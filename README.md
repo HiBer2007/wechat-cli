@@ -336,6 +336,7 @@ The `--type` option (on `history` and `search`):
 
 - **macOS** ≥ 26.3.1
 - **WeChat for Mac** ≤ 4.1.8.100
+- **Weixin for Windows** 4.2.1.56 (verified)
 
 > Older macOS versions or newer WeChat versions may not be compatible.
 
@@ -347,7 +348,7 @@ The `--type` option (on `history` and `search`):
 |----------|--------|-------|
 | macOS (Apple Silicon) | ✅ Supported | Bundled arm64 binary |
 | macOS (Intel) | ✅ Supported | x86_64 binary needed |
-| Windows | ✅ Supported | Reads Weixin.exe process memory |
+| Windows | ✅ Supported | Weixin.exe 4.2.1.56 verified |
 | Linux | ✅ Supported | Reads /proc/pid/mem, requires root |
 
 ---

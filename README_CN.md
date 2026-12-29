@@ -333,6 +333,7 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 
 - **macOS** ≥ 26.3.1
 - **微信 Mac 版** ≤ 4.1.8.100
+- **Windows 微信** 4.2.1.56（已验证）
 
 > macOS 老版本或更新的微信版本可能不兼容。
 
@@ -344,7 +345,7 @@ wechat-cli new-messages                    # 后续: 仅返回上次以来的新
 |------|------|------|
 | macOS (Apple Silicon) | ✅ 支持 | 内置 arm64 二进制 |
 | macOS (Intel) | ✅ 支持 | 需要 x86_64 二进制 |
-| Windows | ✅ 支持 | 读取 Weixin.exe 进程内存 |
+| Windows | ✅ 支持 | 已验证 Weixin.exe 4.2.1.56 |
 | Linux | ✅ 支持 | 读取 /proc/pid/mem，需要 root |
 
 ---
