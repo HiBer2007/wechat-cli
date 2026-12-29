@@ -9,13 +9,12 @@ def extract_keys(db_dir, output_path=None, pid=None, method="auto", timeout=120)
         from .scanner_macos import extract_keys as extract
         if method not in ("auto", "config", "memory", "frida"):
             raise ValueError("macOS 支持 auto/config；Frida 需独立安全路由，目前未支持")
-        return extract(db_dir, output_path, pid=pid,
-                       method="memory" if method == "config" else method, timeout=timeout)
+        return extract(db_dir, output_path, pid=pid)
     if system == "windows":
         from .scanner_windows import extract_keys as extract
         if method not in ("auto", "config", "legacy"):
             raise ValueError("Windows 仅支持 auto/config/legacy")
-        return extract(db_dir, output_path, pid=pid, method=method)
+        return extract(db_dir, output_path, pid=pid)
     if system == "linux":
         from .scanner_linux import extract_keys as extract
         if method not in ("auto", "legacy", "gdb"):
