@@ -565,12 +565,13 @@ def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolv
 
 # ---- 聊天记录查询 ----
 
-def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None, limit=20, offset=0, msg_type_filter=None, resolve_media=False, db_dir=None, sort_reverse=True):
+def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None, limit=20, offset=0, msg_type_filter=None, resolve_media=False, db_dir=None, sort_reverse=True, as_records=False):
     collected = []
     failures = []
     candidate_limit = _candidate_page_size(limit, offset)
     batch_size = min(candidate_limit, _HISTORY_QUERY_BATCH_SIZE)
 
+    builder = _build_history_record if as_records else _build_history_line
     for table_ctx in _iter_table_contexts(ctx):
         try:
             with closing(sqlite3.connect(table_ctx['db_path'])) as conn:
@@ -584,7 +585,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
                     fetch_offset += len(rows)
                     for row in rows:
                         try:
-                            collected.append(_build_history_line(row, table_ctx, names, id_to_username, display_name_fn, resolve_media=resolve_media, db_dir=db_dir))
+                            collected.append(builder(row, table_ctx, names, id_to_username, display_name_fn, resolve_media=resolve_media, db_dir=db_dir))
                         except Exception as e:
                             failures.append(f"local_id={row[0]}: {e}")
                         if len(collected) - before >= candidate_limit:
@@ -596,7 +597,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
 
     total = len(collected)
     paged = _page_ranked_entries(collected, limit, offset, reverse=sort_reverse)
-    return [line for _, line in paged], total, failures
+    return [item for _, item in paged], total, failures
 
 
 # ---- 搜索查询 ----

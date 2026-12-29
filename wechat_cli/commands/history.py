@@ -10,7 +10,7 @@ from ..core.messages import (
     resolve_chat_context,
     validate_pagination,
 )
-from ..output.formatter import Column, QUERY_FORMATS, render_result, warn
+from ..output.formatter import Column, QUERY_FORMATS, render_result, warn, output_jsonl
 from .schema_option import schema_option
 from .filters import MSG_TYPE_CHOICE
 
@@ -71,7 +71,14 @@ def history(ctx, chat_name, limit, offset, from_time, to_time, fmt, msg_type, ty
         start_ts=start_ts, end_ts=end_ts, limit=limit, offset=offset,
         msg_type_filter=type_filter, resolve_media=media, db_dir=app.db_dir,
         sort_reverse=sort_reverse,
+        as_records=(fmt == "jsonl"),
     )
+
+    if fmt == "jsonl":
+        output_jsonl(lines)
+        for failure in failures:
+            click.echo(f"failure: {failure}", err=True)
+        return
 
     data = {
         'chat': chat_ctx['display_name'],
