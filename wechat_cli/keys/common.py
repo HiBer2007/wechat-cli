@@ -229,9 +229,12 @@ def save_results(db_files, salt_to_dbs, key_map, output_path, print_fn):
         print_fn(f"\n[!] 未提取到任何密钥")
         raise RuntimeError("未能从任何微信进程中提取到密钥")
 
-    with open(output_path, 'w', encoding='utf-8') as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
-    print_fn(f"\n密钥保存到: {output_path}")
+    if output_path:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(result, f, indent=2, ensure_ascii=False)
+        print_fn(f"\n密钥保存到: {output_path}")
+    else:
+        print_fn("\n未保存密钥文件（仅内存验证）")
 
     missing = [rel for rel, path, sz, salt_hex, page1 in db_files if salt_hex not in key_map]
     if missing:
