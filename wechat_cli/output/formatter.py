@@ -36,6 +36,11 @@ def output_ndjson(records, file=None):
         file.write('\n')
 
 
+def output_jsonl(records, file=None):
+    """Compatibility alias for line-delimited JSON output."""
+    output_ndjson(records, file)
+
+
 def output_text(text, file=None):
     file = file or sys.stdout
     text = str(text)
